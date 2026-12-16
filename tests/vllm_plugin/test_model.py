@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import sys
+import types
+
 import pytest
 import torch
 from torch import nn
 
-from strands_decider.vllm.model import StrandsDeciderForConditionalGeneration
+from strands_decider.vllm import model as model_module
+from strands_decider.vllm.model import (
+    StrandsDeciderForConditionalGeneration,
+    StrandsDeciderForUnifiedConditionalGeneration,
+    _without_sliding_windows,
+)
 
 IDS = list(range(1000, 1255))
 
@@ -64,3 +72,60 @@ def test_missing_readout_is_refused(parent_loads):
     model = readout_only(torch.zeros(255, 4, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match=r"readout\.safetensors was not loaded"):
         model.load_weights([("model.norm.weight", torch.zeros(1))])
+
+
+def test_unified_plugin_class_mixes_the_decider_over_the_unified_base():
+    """The 12B path subclasses `Gemma4UnifiedForConditionalGeneration` with `_Decider` first,
+    so attribute lookup resolves `compute_logits` / `load_weights` to the decider override."""
+    from vllm.model_executor.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
+
+    mro = StrandsDeciderForUnifiedConditionalGeneration.__mro__
+    assert mro[1].__name__ == "_Decider"
+    assert Gemma4UnifiedForConditionalGeneration in mro
+    assert StrandsDeciderForUnifiedConditionalGeneration.compute_logits is mro[1].compute_logits
+
+
+def test_without_sliding_windows_patches_every_known_gemma4_module(monkeypatch):
+    """`_without_sliding_windows` must drop per-layer windows in both `gemma4` and
+    `gemma4_unified`, and restore the originals on exit — one is the 12B layout, the other
+    is every other size."""
+    captured: list[dict] = []
+
+    def make_fake_attention(tag):
+        def attention_cls(*args, **kwargs):
+            captured.append({"tag": tag, "kwargs": kwargs})
+            return object()
+
+        return attention_cls
+
+    gemma4 = sys.modules["vllm.model_executor.models.gemma4"]
+    gemma4_unified = sys.modules["vllm.model_executor.models.gemma4_unified"]
+    original_a = gemma4.Attention
+    original_b = gemma4_unified.Attention
+
+    monkeypatch.setattr(gemma4, "Attention", make_fake_attention("gemma4"))
+    monkeypatch.setattr(gemma4_unified, "Attention", make_fake_attention("gemma4_unified"))
+
+    with _without_sliding_windows():
+        gemma4.Attention(per_layer_sliding_window=1024)
+        gemma4_unified.Attention(per_layer_sliding_window=2048)
+
+    assert [entry["kwargs"]["per_layer_sliding_window"] for entry in captured] == [None, None]
+    # Monkeypatch restores back to the fakes; the context manager restored our fakes mid-test.
+    assert gemma4.Attention is not original_a
+    assert gemma4_unified.Attention is not original_b
+
+
+def test_without_sliding_windows_skips_a_module_without_an_attention_attr(monkeypatch):
+    """A trimmed vLLM build may ship `gemma4_unified` without the `Attention` symbol; the
+    context manager must skip that entry instead of blowing up before it reaches `gemma4`."""
+    stub = types.ModuleType("vllm.model_executor.models.gemma4_unified")  # no Attention attr
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.gemma4_unified", stub)
+    with _without_sliding_windows():
+        pass  # reached without raising
+
+
+def test_sliding_window_module_list_covers_both_gemma4_variants():
+    """Both layouts the plugin registers must appear in the sliding-window patch list, so
+    neither can accidentally start running with the per-layer local attention mask on."""
+    assert set(model_module._SLIDING_WINDOW_MODULES) == {"gemma4", "gemma4_unified"}
